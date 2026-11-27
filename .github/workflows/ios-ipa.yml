@@ -1,4 +1,4 @@
-name: DOTA PRO LAB - Build IPA from ZIP for Sideloadly
+name: DOTA PRO LAB - Build unsigned IPA from uploaded ZIP
 
 on:
   push:
@@ -15,82 +15,82 @@ concurrency:
 
 jobs:
   build-ipa:
-    name: Unpack ZIP and build unsigned iOS IPA
-    runs-on: macos-26-intel
+    name: Find ZIP, unpack on Mac and build IPA
+    runs-on: macos-15
     timeout-minutes: 90
 
     steps:
-      - name: Download repository (ZIP stays in the repository)
+      - name: Checkout repository (keep uploaded ZIP as-is)
         uses: actions/checkout@v4
 
-      - name: Find and extract the project ZIP on the Mac runner
+      - name: Find and unpack the uploaded project ZIP
+        id: unpack
         shell: bash
         run: |
           set -Eeuo pipefail
-          ZIP_PATH="$GITHUB_WORKSPACE/DOTA_PRO_LAB_GITHUB_READY_FOR_SIDELOADLY.zip"
+          python3 <<'PY'
+          import json
+          import os
+          import sys
+          import zipfile
+          from pathlib import Path, PurePosixPath
 
-          if [[ ! -f "$ZIP_PATH" ]]; then
-            echo "::error::The ZIP file was not found at the repository root. Expected: DOTA_PRO_LAB_GITHUB_READY_FOR_SIDELOADLY.zip"
-            echo "Files currently in the repository root:"
-            ls -la "$GITHUB_WORKSPACE"
-            exit 1
-          fi
+          repo = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          expected_name = "DOTA_PRO_LAB_GITHUB_READY_FOR_SIDELOADLY.zip"
 
-          echo "Checking the uploaded ZIP without modifying it..."
-          unzip -t "$ZIP_PATH"
+          # Prefer a ZIP at the repository root. If its name differs, accept
+          # a single root ZIP. As a fallback, search one directory level down.
+          root_zips = sorted(
+              p for p in repo.iterdir()
+              if p.is_file() and p.suffix.lower() == ".zip"
+          )
+          exact = [p for p in root_zips if p.name.lower() == expected_name.lower()]
 
-          PROJECT_DIR="$RUNNER_TEMP/dota-pro-lab-source"
-          rm -rf "$PROJECT_DIR"
-          mkdir -p "$PROJECT_DIR"
-          unzip -q "$ZIP_PATH" -d "$PROJECT_DIR"
+          if exact:
+              zip_path = exact[0]
+          elif len(root_zips) == 1:
+              zip_path = root_zips[0]
+          else:
+              candidates = sorted(
+                  p for p in repo.rglob("*")
+                  if p.is_file()
+                  and p.suffix.lower() == ".zip"
+                  and ".git" not in p.parts
+              )
+              preferred = [
+                  p for p in candidates
+                  if "dota" in p.name.lower() and "lab" in p.name.lower()
+              ]
+              if len(preferred) == 1:
+                  zip_path = preferred[0]
+              elif len(candidates) == 1:
+                  zip_path = candidates[0]
+              else:
+                  print("::error::Could not identify one project ZIP.")
+                  print("ZIP files found in repository root:")
+                  for p in root_zips:
+                      print(f" - {p.relative_to(repo)}")
+                  print("ZIP files found one folder below repository root:")
+                  for p in candidates:
+                      print(f" - {p.relative_to(repo)}")
+                  print("Upload exactly one DOTA PRO LAB .zip in the repository root.")
+                  sys.exit(1)
 
-          # The uploaded archive contains the project files directly at its root.
-          if [[ ! -f "$PROJECT_DIR/package.json" ]]; then
-            echo "::error::package.json is not at the root of the uploaded ZIP. Archive entries:"
-            unzip -Z1 "$ZIP_PATH" | head -100
-            exit 1
-          fi
+          print(f"Using project archive: {zip_path.relative_to(repo)}")
+          print(f"Archive size: {zip_path.stat().st_size:,} bytes")
 
-          for required in App.tsx index.js app src assets scripts/prepare-ios-native.sh; do
-            if [[ ! -e "$PROJECT_DIR/$required" ]]; then
-              echo "::error::Required project entry is missing from ZIP: $required"
-              exit 1
-            fi
-          done
+          work = Path(os.environ["RUNNER_TEMP"]) / "dota-pro-lab-unpacked"
+          if work.exists():
+              import shutil
+              shutil.rmtree(work)
+          work.mkdir(parents=True)
 
-          echo "DOTA_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project ZIP extracted successfully on the GitHub macOS runner."
-          echo "The original ZIP in the GitHub repository has not been changed or deleted."
-          ls -la "$PROJECT_DIR"
+          try:
+              with zipfile.ZipFile(zip_path) as archive:
+                  bad_member = archive.testzip()
+                  if bad_member:
+                      raise RuntimeError(f"ZIP CRC check failed at: {bad_member}")
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22.13.1
-
-      - name: Show build tools
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          xcodebuild -version
-          ruby --version
-          pod --version
-          node --version
-          npm --version
-          gh --version
-
-      - name: Install JavaScript dependencies
-        working-directory: ${{ runner.temp }}/dota-pro-lab-source
-        run: npm install --no-audit --no-fund
-
-      - name: Validate TypeScript
-        working-directory: ${{ runner.temp }}/dota-pro-lab-source
-        run: npm run typecheck
-
-      - name: Validate SQLite migrations
-        working-directory: ${{ runner.temp }}/dota-pro-lab-source
-        run: npm run test:sql
-
-      - name: Validate React Native autolinking
-        working-directory: ${{ runner.temp }}/dota-pro-lab-source
-        run: npx react-native config > "$RUNNER_TEMP/react-native-config.json"
+                  # Reject path traversal entries before extraction.
+                  for member in archive.infolist():
+                      member_path = PurePosixPath(member.filename)
