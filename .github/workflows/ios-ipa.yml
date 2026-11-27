@@ -1,9 +1,8 @@
-name: DOTA PRO LAB - Build unsigned IPA from uploaded ZIP
+name: DOTA PRO LAB - Build unsigned IPA from ZIP
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,82 +14,83 @@ concurrency:
 
 jobs:
   build-ipa:
-    name: Find ZIP, unpack on Mac and build IPA
-    runs-on: macos-15
+    name: Build IPA from the ZIP kept in GitHub
+    runs-on: macos-15-intel
     timeout-minutes: 90
 
     steps:
-      - name: Checkout repository (keep uploaded ZIP as-is)
-        uses: actions/checkout@v4
+      - name: Checkout repository (do not unpack ZIP on your PC)
+        uses: actions/checkout@v7
 
-      - name: Find and unpack the uploaded project ZIP
-        id: unpack
+      - name: Find and extract ZIP on GitHub's Mac
+        id: source
         shell: bash
         run: |
           set -Eeuo pipefail
-          python3 <<'PY'
-          import json
-          import os
-          import sys
-          import zipfile
-          from pathlib import Path, PurePosixPath
+          ROOT="$GITHUB_WORKSPACE"
+          DEST="$RUNNER_TEMP/dota-pro-lab-source"
 
-          repo = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
-          expected_name = "DOTA_PRO_LAB_GITHUB_READY_FOR_SIDELOADLY.zip"
+          echo "Repository files:"
+          ls -lah "$ROOT"
+          echo "ZIP files in repository:"
+          find "$ROOT" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print || true
 
-          # Prefer a ZIP at the repository root. If its name differs, accept
-          # a single root ZIP. As a fallback, search one directory level down.
-          root_zips = sorted(
-              p for p in repo.iterdir()
-              if p.is_file() and p.suffix.lower() == ".zip"
-          )
-          exact = [p for p in root_zips if p.name.lower() == expected_name.lower()]
+          ZIP_PATH="$ROOT/DOTA_PRO_LAB_GITHUB_READY_FOR_SIDELOADLY.zip"
+          if [[ ! -f "$ZIP_PATH" ]]; then
+            ZIP_PATH="$(find "$ROOT" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print | sort | head -n 1 || true)"
+          fi
+          if [[ -z "$ZIP_PATH" || ! -f "$ZIP_PATH" ]]; then
+            echo "::error title=ZIP not found::No ZIP file exists in the repository. Keep your project as a ZIP in the repository; no local extraction is needed."
+            exit 1
+          fi
 
-          if exact:
-              zip_path = exact[0]
-          elif len(root_zips) == 1:
-              zip_path = root_zips[0]
-          else:
-              candidates = sorted(
-                  p for p in repo.rglob("*")
-                  if p.is_file()
-                  and p.suffix.lower() == ".zip"
-                  and ".git" not in p.parts
-              )
-              preferred = [
-                  p for p in candidates
-                  if "dota" in p.name.lower() and "lab" in p.name.lower()
-              ]
-              if len(preferred) == 1:
-                  zip_path = preferred[0]
-              elif len(candidates) == 1:
-                  zip_path = candidates[0]
-              else:
-                  print("::error::Could not identify one project ZIP.")
-                  print("ZIP files found in repository root:")
-                  for p in root_zips:
-                      print(f" - {p.relative_to(repo)}")
-                  print("ZIP files found one folder below repository root:")
-                  for p in candidates:
-                      print(f" - {p.relative_to(repo)}")
-                  print("Upload exactly one DOTA PRO LAB .zip in the repository root.")
-                  sys.exit(1)
+          echo "Selected ZIP: $ZIP_PATH"
+          ls -lh "$ZIP_PATH"
+          file "$ZIP_PATH"
+          if ! /usr/bin/unzip -tq "$ZIP_PATH"; then
+            echo "::error title=ZIP integrity check failed::GitHub found the file, but it is not a valid ZIP archive or its contents are damaged."
+            exit 1
+          fi
 
-          print(f"Using project archive: {zip_path.relative_to(repo)}")
-          print(f"Archive size: {zip_path.stat().st_size:,} bytes")
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          if ! /usr/bin/unzip -q "$ZIP_PATH" -d "$DEST"; then
+            echo "::error title=ZIP extraction failed::The archive passed its integrity check but unzip could not extract it."
+            exit 1
+          fi
 
-          work = Path(os.environ["RUNNER_TEMP"]) / "dota-pro-lab-unpacked"
-          if work.exists():
-              import shutil
-              shutil.rmtree(work)
-          work.mkdir(parents=True)
+          echo "Extracted files (first 80):"
+          find "$DEST" -maxdepth 4 -print | head -80
+          PACKAGE_JSON="$(find "$DEST" -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
+          if [[ -z "$PACKAGE_JSON" || ! -f "$PACKAGE_JSON" ]]; then
+            echo "::error title=package.json missing::The ZIP was extracted but no package.json exists inside it."
+            echo "Archive file list:"
+            /usr/bin/unzip -Z1 "$ZIP_PATH" | head -100 || true
+            exit 1
+          fi
 
+          PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
+          echo "Detected package.json: $PACKAGE_JSON"
+          echo "Project directory: $PROJECT_DIR"
+
+          python3 - "$PACKAGE_JSON" <<'PY'
+          import json, pathlib, sys
+          package_file = pathlib.Path(sys.argv[1])
           try:
-              with zipfile.ZipFile(zip_path) as archive:
-                  bad_member = archive.testzip()
-                  if bad_member:
-                      raise RuntimeError(f"ZIP CRC check failed at: {bad_member}")
+              package = json.loads(package_file.read_text(encoding="utf-8"))
+          except Exception as error:
+              print(f"::error title=Invalid package.json::{error}")
+              raise SystemExit(1)
+          print(f"Project package name: {package.get('name', '<missing>')}")
+          if package.get("name") != "dota-pro-lab":
+              print("::error title=Wrong project archive::package.json does not identify the DOTA PRO LAB project.")
+              raise SystemExit(1)
+          PY
 
-                  # Reject path traversal entries before extraction.
-                  for member in archive.infolist():
-                      member_path = PurePosixPath(member.filename)
+          REQUIRED=(
+            "App.tsx"
+            "index.js"
+            "tsconfig.json"
+            "assets/icon.png"
+            "assets/splash.png"
+            "scripts/prepare-ios-native.sh"
