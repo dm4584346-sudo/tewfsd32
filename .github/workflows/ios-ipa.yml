@@ -1,4 +1,45 @@
-cd "$DOTA_PROJECT_DIR"
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+  # при необходимости добавьте автозапуск:
+  # push:
+  #   branches: [ main ]
+
+permissions:
+  contents: write   # нужно для gh release create
+
+jobs:
+  build-ios:
+    name: Build unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    env:
+      DOTA_PROJECT_DIR: ${{ github.workspace }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          npm ci
+
+      - name: Typecheck
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
           npm run typecheck
 
       - name: SQLite migration check
@@ -84,7 +125,7 @@ cd "$DOTA_PROJECT_DIR"
           ls -lh "$IPA_PATH"
 
       - name: Upload IPA artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: DOTA_PRO_LAB_UNSIGNED_FOR_SIDELOADLY
           path: ${{ steps.package.outputs.ipa_path }}
