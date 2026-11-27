@@ -1,96 +1,116 @@
-name: DOTA PRO LAB - Build unsigned IPA from ZIP
+cd "$DOTA_PROJECT_DIR"
+          npm run typecheck
 
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
-concurrency:
-  group: dota-pro-lab-ipa-${{ github.ref }}
-  cancel-in-progress: false
-
-jobs:
-  build-ipa:
-    name: Build IPA from the ZIP kept in GitHub
-    runs-on: macos-15-intel
-    timeout-minutes: 90
-
-    steps:
-      - name: Checkout repository (do not unpack ZIP on your PC)
-        uses: actions/checkout@v7
-
-      - name: Find and extract ZIP on GitHub's Mac
-        id: source
+      - name: SQLite migration check
         shell: bash
         run: |
           set -Eeuo pipefail
-          ROOT="$GITHUB_WORKSPACE"
-          DEST="$RUNNER_TEMP/dota-pro-lab-source"
+          cd "$DOTA_PROJECT_DIR"
+          python3 scripts/validate-sql-migrations.py
 
-          echo "Repository files:"
-          ls -lah "$ROOT"
-          echo "ZIP files in repository:"
-          find "$ROOT" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print || true
+      - name: React Native autolinking check
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          npx react-native config > "$RUNNER_TEMP/react-native-config.json"
 
-          ZIP_PATH="$ROOT/DOTA_PRO_LAB_GITHUB_READY_FOR_SIDELOADLY.zip"
-          if [[ ! -f "$ZIP_PATH" ]]; then
-            ZIP_PATH="$(find "$ROOT" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print | sort | head -n 1 || true)"
-          fi
-          if [[ -z "$ZIP_PATH" || ! -f "$ZIP_PATH" ]]; then
-            echo "::error title=ZIP not found::No ZIP file exists in the repository. Keep your project as a ZIP in the repository; no local extraction is needed."
+      - name: Generate native iOS project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          npm run prepare:ios
+
+      - name: Install CocoaPods
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          pod install --project-directory=ios
+
+      - name: Verify Xcode workspace and scheme
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          xcodebuild -list -workspace ios/DotaProLab.xcworkspace
+
+      - name: Build unsigned iOS archive
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set -o pipefail
+          cd "$DOTA_PROJECT_DIR"
+          xcodebuild \
+            -workspace ios/DotaProLab.xcworkspace \
+            -scheme DotaProLab \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/DOTA_PRO_LAB.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive | tee "$RUNNER_TEMP/xcode-archive.log"
+
+      - name: Package and validate unsigned IPA
+        id: package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          APP_DIR="$RUNNER_TEMP/DOTA_PRO_LAB.xcarchive/Products/Applications"
+          APP_PATH="$(find "$APP_DIR" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          if [[ -z "$APP_PATH" || ! -d "$APP_PATH" ]]; then
+            echo "::error title=App bundle missing::Xcode did not produce an .app bundle."
             exit 1
           fi
 
-          echo "Selected ZIP: $ZIP_PATH"
-          ls -lh "$ZIP_PATH"
-          file "$ZIP_PATH"
-          if ! /usr/bin/unzip -tq "$ZIP_PATH"; then
-            echo "::error title=ZIP integrity check failed::GitHub found the file, but it is not a valid ZIP archive or its contents are damaged."
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist")
+          if [[ "$BUNDLE_ID" != "com.dotaprolab.mobile" ]]; then
+            echo "::error title=Bundle ID mismatch::Expected com.dotaprolab.mobile; found $BUNDLE_ID."
             exit 1
           fi
 
-          rm -rf "$DEST"
-          mkdir -p "$DEST"
-          if ! /usr/bin/unzip -q "$ZIP_PATH" -d "$DEST"; then
-            echo "::error title=ZIP extraction failed::The archive passed its integrity check but unzip could not extract it."
-            exit 1
-          fi
+          PACKAGE_DIR="$RUNNER_TEMP/ipa-package"
+          IPA_PATH="$RUNNER_TEMP/DOTA_PRO_LAB_UNSIGNED.ipa"
+          mkdir -p "$PACKAGE_DIR/Payload"
+          ditto "$APP_PATH" "$PACKAGE_DIR/Payload/$(basename "$APP_PATH")"
+          (cd "$PACKAGE_DIR" && /usr/bin/zip -qry "$IPA_PATH" Payload)
+          test -s "$IPA_PATH"
+          /usr/bin/unzip -tq "$IPA_PATH"
+          /usr/bin/unzip -Z1 "$IPA_PATH" | grep -Eq '^Payload/[^/]+\.app/Info\.plist$'
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$IPA_PATH"
 
-          echo "Extracted files (first 80):"
-          find "$DEST" -maxdepth 4 -print | head -80
-          PACKAGE_JSON="$(find "$DEST" -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
-          if [[ -z "$PACKAGE_JSON" || ! -f "$PACKAGE_JSON" ]]; then
-            echo "::error title=package.json missing::The ZIP was extracted but no package.json exists inside it."
-            echo "Archive file list:"
-            /usr/bin/unzip -Z1 "$ZIP_PATH" | head -100 || true
-            exit 1
-          fi
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: DOTA_PRO_LAB_UNSIGNED_FOR_SIDELOADLY
+          path: ${{ steps.package.outputs.ipa_path }}
+          if-no-files-found: error
+          retention-days: 14
 
-          PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
-          echo "Detected package.json: $PACKAGE_JSON"
-          echo "Project directory: $PROJECT_DIR"
+      - name: Publish IPA in GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          TAG="ios-unsigned-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/DOTA_PRO_LAB_UNSIGNED.ipa" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "DOTA PRO LAB iOS build #${GITHUB_RUN_NUMBER}" \
+            --notes "Unsigned IPA for Sideloadly. Sideloadly signs the application before installation. The source ZIP remains in the repository."
 
-          python3 - "$PACKAGE_JSON" <<'PY'
-          import json, pathlib, sys
-          package_file = pathlib.Path(sys.argv[1])
-          try:
-              package = json.loads(package_file.read_text(encoding="utf-8"))
-          except Exception as error:
-              print(f"::error title=Invalid package.json::{error}")
-              raise SystemExit(1)
-          print(f"Project package name: {package.get('name', '<missing>')}")
-          if package.get("name") != "dota-pro-lab":
-              print("::error title=Wrong project archive::package.json does not identify the DOTA PRO LAB project.")
-              raise SystemExit(1)
-          PY
-
-          REQUIRED=(
-            "App.tsx"
-            "index.js"
-            "tsconfig.json"
-            "assets/icon.png"
-            "assets/splash.png"
-            "scripts/prepare-ios-native.sh"
+      - name: Write build summary
+        if: success()
+        run: |
+          {
+            echo '## DOTA PRO LAB IPA created'
+            echo '- File: `DOTA_PRO_LAB_UNSIGNED.ipa`'
+            echo '- Available in GitHub Actions artifacts and GitHub Releases'
+            echo '- Original source ZIP remains in the repository'
+            echo '- No Expo, EAS or Apple signing secrets were used'
+          } >> "$GITHUB_STEP_SUMMARY"
